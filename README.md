@@ -39,9 +39,12 @@ cd ..
 echo "Main-Class: layout.ImportExport" > manifest.txt
 jar cfm bin/gexf_layout.jar manifest.txt -C build_classes .
 
+## Running
+java -jar bin/gexf_layout.jar < input_graph.gexf > laid_out_graph.gexf
+
 ## License
 
-This software is licensed under the **Common Development and Distribution License (CDDL) Version 1.0**. 
+This software is licensed under the **Common Development and Distribution License (CDDL) Version 1.0** (same as GEPHI toolkit). 
 
 You are free to use, modify, and distribute this software for both academic and commercial purposes, provided that any modifications to the licensed source files are also made available under the CDDL. 
 

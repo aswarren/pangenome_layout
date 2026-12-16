@@ -10,11 +10,16 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.StringWriter;
-//import java.io.StringWriter;
-import java.util.concurrent.TimeUnit;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
+import org.gephi.graph.api.Graph;
 import org.gephi.graph.api.GraphController;
 import org.gephi.graph.api.GraphModel;
+import org.gephi.graph.api.Node;
+import org.gephi.graph.api.NodeData;
 import org.gephi.io.exporter.api.ExportController;
 import org.gephi.io.exporter.spi.CharacterExporter;
 import org.gephi.io.exporter.spi.GraphExporter;
@@ -185,18 +190,126 @@ public class ImportExport {
 	Approximate Repulsion = true, 
 	Approximation 1.2 
 	**/
+	private int resolveThreadCount() {
+		String prop = System.getProperty("panaconda.threads");
+		if (prop != null && !prop.trim().isEmpty()) {
+			try {
+				int parsed = Integer.parseInt(prop.trim());
+				if (parsed >= 1) {
+					return Math.min(8, parsed);
+				}
+			} catch (NumberFormatException e) {
+				// ignore invalid property and fall back to runtime detection
+			}
+		}
+		int avail = Runtime.getRuntime().availableProcessors();
+		return Math.max(1, Math.min(4, avail));
+	}
+
+	/**
+	 * Counts node pairs closer than (size_u + size_v) * clearanceFactor in O(N) expected time
+	 * using a 2D spatial hash grid so Stage 3 de-occlusion converges deterministically across hardware.
+	 */
+	private int countCloseNodePairs(GraphModel graphModel, float clearanceFactor) {
+		if (graphModel == null || graphModel.getGraph() == null) {
+			return 0;
+		}
+		Graph graph = graphModel.getGraph();
+		graph.readLock();
+		Node[] nodes;
+		try {
+			nodes = graph.getNodes().toArray();
+		} finally {
+			graph.readUnlock();
+		}
+		int n = nodes.length;
+		if (n <= 1) {
+			return 0;
+		}
+
+		float[] xs = new float[n];
+		float[] ys = new float[n];
+		float[] rs = new float[n];
+		float maxR = 10.0f;
+		for (int i = 0; i < n; i++) {
+			NodeData nd = nodes[i].getNodeData();
+			xs[i] = nd.x();
+			ys[i] = nd.y();
+			float sz = nd.getSize();
+			if (sz <= 0.0f) {
+				sz = 10.0f;
+			}
+			rs[i] = sz;
+			if (sz > maxR) {
+				maxR = sz;
+			}
+		}
+
+		float cellSize = Math.max(1.0f, 2.0f * maxR * clearanceFactor);
+		Map<Long, List<Integer>> grid = new HashMap<Long, List<Integer>>(n * 2);
+		for (int i = 0; i < n; i++) {
+			int gx = (int) Math.floor(xs[i] / cellSize);
+			int gy = (int) Math.floor(ys[i] / cellSize);
+			long key = (((long) gx) << 32) ^ (gy & 0xffffffffL);
+			List<Integer> cell = grid.get(key);
+			if (cell == null) {
+				cell = new ArrayList<Integer>(4);
+				grid.put(key, cell);
+			}
+			cell.add(Integer.valueOf(i));
+		}
+
+		int closePairs = 0;
+		for (int i = 0; i < n; i++) {
+			int gx = (int) Math.floor(xs[i] / cellSize);
+			int gy = (int) Math.floor(ys[i] / cellSize);
+			for (int dx = -1; dx <= 1; dx++) {
+				for (int dy = -1; dy <= 1; dy++) {
+					long nKey = (((long) (gx + dx)) << 32) ^ ((gy + dy) & 0xffffffffL);
+					List<Integer> bucket = grid.get(nKey);
+					if (bucket == null) {
+						continue;
+					}
+					for (int bi = 0, bLen = bucket.size(); bi < bLen; bi++) {
+						int j = bucket.get(bi).intValue();
+						if (j <= i) {
+							continue;
+						}
+						float minAllowed = (rs[i] + rs[j]) * clearanceFactor;
+						float ddx = xs[i] - xs[j];
+						if (Math.abs(ddx) >= minAllowed) {
+							continue;
+						}
+						float ddy = ys[i] - ys[j];
+						if (Math.abs(ddy) >= minAllowed) {
+							continue;
+						}
+						if ((ddx * ddx + ddy * ddy) < (minAllowed * minAllowed)) {
+							closePairs++;
+						}
+					}
+				}
+			}
+		}
+		return closePairs;
+	}
+
 	public void panacondaLayout(GraphModel graphModel) {
-		
-		//YifanHuMultiLevel yfumulti=new YifanHuMultiLevel();
-		//Layout firstlayout = yfumulti.buildLayout();
-		
-		
+		int nodeCount = (graphModel != null && graphModel.getGraph() != null) ? graphModel.getGraph().getNodeCount() : 0;
+		int workerThreads = resolveThreadCount();
+
+		// Deterministic hardware-invariant iteration budgets (replaces wall-clock AutoLayout timers)
+		int maxYifanSteps = 5000;
+		int stage2Steps = (nodeCount <= 500) ? 350 : ((nodeCount <= 6000) ? 750 : 500);
+		boolean stage3BarnesHut = (nodeCount > 6000);
+		int minStage3Steps = (nodeCount <= 500) ? 80 : 140;
+		int maxStage3Steps = stage3BarnesHut ? 550 : 650;
+
 		YifanHuMultiLevel yfumulti = new YifanHuMultiLevel();
-		MaximalMatchingCoarsening coarsening=new MaximalMatchingCoarsening();
-		MultiLevelLayout firstlayout=new MultiLevelLayout(yfumulti, coarsening);
+		MaximalMatchingCoarsening coarsening = new MaximalMatchingCoarsening();
+		MultiLevelLayout firstlayout = new MultiLevelLayout(yfumulti, coarsening);
 		firstlayout.setGraphModel(graphModel);
 		firstlayout.resetPropertiesValues();
-		//firstlayout.setGraphModel(graphModel);
 		firstlayout.setQuadTreeMaxLevel(20);
 		firstlayout.setBarnesHutTheta(1.2f);
 		firstlayout.setMinSize(3);
@@ -204,79 +317,86 @@ public class ImportExport {
 		firstlayout.setStepRatio(0.97f);
 		firstlayout.setOptimalDistance(100f);
 		LayoutProperty stuff[] = firstlayout.getProperties();
-		//firstlayout.initAlgo();
-		//firstlayout.goAlgo();
-		//firstlayout.endAlgo();
-		
-		
-		ForceAtlas2 secondlayout= new ForceAtlas2(null);
+
+		ForceAtlas2 secondlayout = new ForceAtlas2(null);
 		secondlayout.setGraphModel(graphModel);
 		secondlayout.resetPropertiesValues();
-		secondlayout.setThreadsCount(4);
+		secondlayout.setThreadsCount(workerThreads);
 		secondlayout.setEdgeWeightInfluence(0.1);
-		secondlayout.setScalingRatio(2.0);
+		secondlayout.setScalingRatio(3.0);
 		secondlayout.setGravity(1.0);
 		secondlayout.setJitterTolerance(1d);
 		secondlayout.setBarnesHutOptimize(true);
 		secondlayout.setBarnesHutTheta(1.2);
-		
-		ForceAtlas2 thirdlayout= new ForceAtlas2(null);
+		secondlayout.setAdjustSizes(false);
+
+		ForceAtlas2 thirdlayout = new ForceAtlas2(null);
 		thirdlayout.setGraphModel(graphModel);
 		thirdlayout.resetPropertiesValues();
-		//prevent overlap
 		thirdlayout.setAdjustSizes(true);
-		thirdlayout.setThreadsCount(4);
-		thirdlayout.setEdgeWeightInfluence(1.0);
-		thirdlayout.setScalingRatio(2.0);
+		thirdlayout.setThreadsCount(workerThreads);
+		thirdlayout.setEdgeWeightInfluence(0.1);
+		thirdlayout.setScalingRatio(3.0);
 		thirdlayout.setGravity(1.0);
 		thirdlayout.setJitterTolerance(1d);
-		thirdlayout.setBarnesHutOptimize(false);
-		thirdlayout.setBarnesHutTheta(1.2);
-		
-		
-		AutoLayout autolayout = new AutoLayout(12, TimeUnit.SECONDS);
-		autolayout.setGraphModel(graphModel);
-		autolayout.addLayout(firstlayout, 1f);
-		//autolayout.addLayout(secondlayout, 1.0f);
-        try{
-		    autolayout.execute();
-        } catch (NullPointerException e){
-            System.err.println("Layout converged early. Ignoring Gephi Toolkit NPE...");
-        }
-		firstlayout.endAlgo();
-		
-		AutoLayout autolayout2 = new AutoLayout(6, TimeUnit.SECONDS);
-		autolayout2.setGraphModel(graphModel);
-		//autolayout2.addLayout(secondlayout, 1f);
-		AutoLayout.DynamicProperty edgeInfluence =AutoLayout.createDynamicProperty("forceAtlas2.edgeWeightInfluence.name", new Double(0.1), 0f);
-		AutoLayout.DynamicProperty scalingRatio =AutoLayout.createDynamicProperty("forceAtlas2.scalingRatio.name", new Double(3), 0f);
-		autolayout2.addLayout(secondlayout, 1f, new AutoLayout.DynamicProperty[]{edgeInfluence, scalingRatio});
-		autolayout2.execute();
-		secondlayout.endAlgo();
-		
-		
-		
-		AutoLayout autolayout3 = new AutoLayout(3, TimeUnit.SECONDS);
-		autolayout3.setGraphModel(graphModel);
-		AutoLayout.DynamicProperty adjustBySizeProperty = AutoLayout.createDynamicProperty("forceAtlas2.adjustSizes.name", Boolean.TRUE, 0f);
-		AutoLayout.DynamicProperty barnesHut = AutoLayout.createDynamicProperty("forceAtlas2.barnesHutOptimization.name", Boolean.FALSE, 0f);
-		autolayout3.addLayout(thirdlayout, 1f, new AutoLayout.DynamicProperty[]{adjustBySizeProperty, barnesHut, edgeInfluence, scalingRatio});
-		autolayout3.execute();
-		thirdlayout.endAlgo();
-		
-		
-	
-		
-		/*if (firstlayout.canAlgo()) {
-			firstlayout.initAlgo();
-			int c = 1;
-			while (c <= 20) {
+		thirdlayout.setBarnesHutOptimize(stage3BarnesHut);
+		thirdlayout.setBarnesHutTheta(stage3BarnesHut ? 0.9 : 1.2);
+
+		// Stage 1: YifanHu Multilevel coarsening & refinement until natural hierarchy convergence
+		int yifanSteps = 0;
+		firstlayout.initAlgo();
+		try {
+			while (yifanSteps < maxYifanSteps && firstlayout.canAlgo()) {
 				firstlayout.goAlgo();
-				c++;
+				yifanSteps++;
 			}
+		} catch (NullPointerException e) {
+			// Gephi Toolkit MultiLevelLayout throws NPE upon exiting final coarsening level
+		} finally {
 			firstlayout.endAlgo();
-			
-		}*/
+		}
+
+		// Stage 2: ForceAtlas2 global relaxation (fixed deterministic iteration count)
+		int s2Steps = 0;
+		secondlayout.initAlgo();
+		try {
+			while (s2Steps < stage2Steps && secondlayout.canAlgo()) {
+				secondlayout.goAlgo();
+				s2Steps++;
+			}
+		} finally {
+			secondlayout.endAlgo();
+		}
+
+		// Stage 3: ForceAtlas2 anti-collision de-occlusion (deterministic iterations with zero-overlap early exit)
+		int s3Steps = 0;
+		int remainingClose = -1;
+		thirdlayout.initAlgo();
+		try {
+			while (s3Steps < maxStage3Steps && thirdlayout.canAlgo()) {
+				thirdlayout.goAlgo();
+				s3Steps++;
+				if (s3Steps >= minStage3Steps && ((s3Steps - minStage3Steps) % 25 == 0 || s3Steps == maxStage3Steps)) {
+					remainingClose = countCloseNodePairs(graphModel, 1.05f);
+					if (remainingClose == 0) {
+						break;
+					}
+				}
+			}
+		} finally {
+			thirdlayout.endAlgo();
+		}
+
+		if (remainingClose < 0) {
+			remainingClose = countCloseNodePairs(graphModel, 1.0f);
+		}
+		System.err.println(
+			"# panacondaLayout complete: nodes=" + nodeCount
+			+ " threads=" + workerThreads
+			+ " steps=" + yifanSteps + "/" + s2Steps + "/" + s3Steps
+			+ " stage3BarnesHut=" + stage3BarnesHut
+			+ " closePairs=" + remainingClose
+		);
 	}
 
 	
